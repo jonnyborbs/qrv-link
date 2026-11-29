@@ -47,6 +47,10 @@ static const char *TAG = "bridge";
 #define RETRY_PERIOD_MS    5000 /* re-try a radio that did not answer */
 #define APP_TX_BUF_SIZE    4096 /* app -> radio; several queued frames */
 #define APP_TX_WAIT_MS     5000 /* how long app data may wait for KISS to come up */
+#define TX_MARGIN_MS       500  /* after the estimated end of the radio's transmission */
+#define TX_WAIT_MAX_MS     10000 /* longest wait for the radio to finish sending */
+#define BUSY_RETRY_MS      250  /* CAT "N" (busy): wait this long before asking again */
+#define BUSY_WAIT_MAX_MS   5000 /* give up on a command the radio keeps refusing with "N" */
 
 #define NVS_NAMESPACE      "qrvlink"
 #define NVS_KEY_ORIG_TN    "orig_tn"
@@ -207,6 +211,68 @@ static uint32_t estimate_tx_ms(size_t frame_len)
     return s_txdelay_ms + bits * 1000 / s_tnc_baud + 50;
 }
 
+/* When the radio should be done sending the data frames we have handed its
+ * TNC: each frame queues behind the previous one. Written by the app_tx task,
+ * read by the control task. */
+static portMUX_TYPE s_tx_mux = portMUX_INITIALIZER_UNLOCKED;
+static int64_t s_tx_busy_until_us;
+
+static void tx_track_frame(uint32_t tx_ms)
+{
+    const int64_t now = esp_timer_get_time();
+    taskENTER_CRITICAL(&s_tx_mux);
+    if (s_tx_busy_until_us < now) {
+        s_tx_busy_until_us = now;
+    }
+    s_tx_busy_until_us += (int64_t)tx_ms * 1000;
+    taskEXIT_CRITICAL(&s_tx_mux);
+}
+
+static int64_t tx_busy_until(void)
+{
+    taskENTER_CRITICAL(&s_tx_mux);
+    const int64_t t = s_tx_busy_until_us;
+    taskEXIT_CRITICAL(&s_tx_mux);
+    return t;
+}
+
+/*
+ * Before taking the TNC out of KISS, let the radio finish sending what we have
+ * handed it. Leaving KISS (and then changing the band and re-entering KISS)
+ * while the TNC was still transmitting has rebooted the TM-D750. KISS gives no
+ * "transmission done" signal, so this waits for the estimate plus a margin, and
+ * keeps waiting while the app is still queueing frames, up to TX_WAIT_MAX_MS.
+ * Control task only.
+ */
+static void wait_tx_done(const char *why)
+{
+    const int64_t start = esp_timer_get_time();
+    bool logged = false;
+    for (;;) {
+        const int64_t now = esp_timer_get_time();
+        const int64_t ready = tx_busy_until() + (int64_t)TX_MARGIN_MS * 1000;
+        if (now >= ready) {
+            break;
+        }
+        if (now - start >= (int64_t)TX_WAIT_MAX_MS * 1000) {
+            ESP_LOGW(TAG, "%s: radio may still be sending after %d ms; going ahead", why,
+                     TX_WAIT_MAX_MS);
+            return;
+        }
+        if (!logged) {
+            ESP_LOGI(TAG, "%s: waiting about %lld ms for the radio to finish sending", why,
+                     (long long)((ready - now) / 1000));
+            logged = true;
+        }
+        int64_t step_ms = (ready - now) / 1000 + 1;
+        vTaskDelay(pdMS_TO_TICKS(step_ms < 100 ? step_ms : 100));
+    }
+    if (logged) {
+        ESP_LOGI(TAG, "%s: radio done sending after %lld ms", why,
+                 (long long)((esp_timer_get_time() - start) / 1000));
+    }
+}
+
 static void on_radio_rx(const uint8_t *data, size_t len, void *ctx)
 {
     (void)ctx;
@@ -334,18 +400,44 @@ static bool reply_matches(const char *cmd, const char *reply)
            (strncmp(cmd, "MR", 2) == 0 && strcmp(reply, "N") == 0);
 }
 
+/*
+ * Send a CAT command and wait for its reply. "N" means the radio can't do it
+ * right now (for example while it is transmitting): wait and ask again, for up
+ * to BUSY_WAIT_MAX_MS, instead of moving on to the next step. The exception is
+ * the bare "MR b" query, where "N" is the answer (the band is on the VFO).
+ */
 static esp_err_t cat_query(const char *cmd, char *reply, size_t reply_size)
 {
+    const bool n_is_answer = strncmp(cmd, "MR", 2) == 0 && strlen(cmd) == 4;
+    int64_t busy_since = 0;
     esp_err_t err = ESP_FAIL;
-    for (int attempt = 1; attempt <= CAT_ATTEMPTS; attempt++) {
+    for (int attempt = 1; attempt <= CAT_ATTEMPTS;) {
         err = cat_command(cmd, reply, reply_size, CAT_TIMEOUT_MS);
+        if (err == ESP_OK && strcmp(reply, "N") == 0 && !n_is_answer) {
+            const int64_t now = esp_timer_get_time();
+            if (busy_since == 0) {
+                busy_since = now;
+                ESP_LOGW(TAG, "%s: radio busy (N); waiting", cmd);
+            }
+            if (now - busy_since < (int64_t)BUSY_WAIT_MAX_MS * 1000) {
+                vTaskDelay(pdMS_TO_TICKS(BUSY_RETRY_MS));
+                continue; /* "busy" doesn't use up an attempt */
+            }
+            ESP_LOGE(TAG, "%s: radio still busy after %d ms", cmd, BUSY_WAIT_MAX_MS);
+            return ESP_ERR_INVALID_STATE;
+        }
         if (err == ESP_OK && reply_matches(cmd, reply)) {
+            if (busy_since) {
+                ESP_LOGI(TAG, "%s: accepted after %lld ms busy", cmd,
+                         (long long)((esp_timer_get_time() - busy_since) / 1000));
+            }
             return ESP_OK;
         }
         if (err == ESP_OK) {
             ESP_LOGW(TAG, "%s: ignoring stray reply '%s'", cmd, reply);
             err = ESP_ERR_INVALID_RESPONSE;
         }
+        attempt++;
     }
     return err;
 }
@@ -437,6 +529,45 @@ static bool exit_kiss_to_cat(void)
     return wake_radio();
 }
 
+/*
+ * Make sure the radio answers CAT before a CAT step, when we haven't put its
+ * TNC in KISS ourselves. If the user switched the TNC to KISS on the radio
+ * since bring-up, the radio stops answering CAT: leave KISS, and save "TN 2,b"
+ * as the mode to restore when the session ends (unless a mode is already
+ * saved), so the radio goes back to KISS as the user had it.
+ */
+static bool ensure_cat(void)
+{
+    if (s_in_kiss) {
+        return true; /* ours: the caller leaves KISS itself */
+    }
+    char reply[CAT_LINE_MAX];
+    cat_reset();
+    if (cat_command("ID", reply, sizeof(reply), FAST_EXIT_ID_MS) == ESP_OK &&
+        strncmp(reply, "ID ", 3) == 0) {
+        return true;
+    }
+    ESP_LOGW(TAG, "radio not answering CAT; its TNC was probably switched to KISS on the radio");
+    if (!exit_kiss_to_cat()) {
+        ESP_LOGE(TAG, "radio silent after KISS exit");
+        s_radio_ok = false;
+        return false;
+    }
+    char mode, band, saved[sizeof(s_orig_tn)];
+    if (cat_query("TN", reply, sizeof(reply)) != ESP_OK || !parse_tn(reply, &mode, &band)) {
+        ESP_LOGW(TAG, "left the radio's KISS mode, but cannot read TN to remember it");
+        return true;
+    }
+    if (nvs_load_orig(saved, sizeof(saved))) {
+        ESP_LOGI(TAG, "left the radio's KISS mode (now %s); keeping saved mode %s", reply, saved);
+        return true;
+    }
+    snprintf(s_orig_tn, sizeof(s_orig_tn), "TN 2,%c", band);
+    nvs_store_orig(s_orig_tn);
+    ESP_LOGI(TAG, "left the radio's KISS mode (now %s); will put it back to %s", reply, s_orig_tn);
+    return true;
+}
+
 /* ---------- state transitions (control task only) ---------- */
 
 static void radio_bringup(void)
@@ -490,6 +621,9 @@ static void radio_bringup(void)
  */
 static bool capture_orig_tn(void)
 {
+    if (!ensure_cat()) { /* may save the user's KISS mode as the original */
+        return false;
+    }
     char saved[sizeof(s_orig_tn)];
     if (nvs_load_orig(saved, sizeof(saved))) {
         strlcpy(s_orig_tn, saved, sizeof(s_orig_tn));
@@ -733,9 +867,15 @@ static void qsy_handle(bridge_event_t type, uint32_t hz)
         return;
     }
     const bool was_kiss = s_in_kiss;
+    if (was_kiss) {
+        wait_tx_done(type == EV_QSY ? "QSY" : type == EV_SET_BAUD ? "baud change" : "QSY restore");
+    }
     if (was_kiss && !exit_kiss_to_cat()) {
         ESP_LOGE(TAG, "radio silent after KISS exit");
         s_radio_ok = false;
+        return;
+    }
+    if (!was_kiss && !ensure_cat()) { /* the user may have put the TNC in KISS */
         return;
     }
     if (type == EV_QSY || type == EV_SET_BAUD) {
@@ -766,6 +906,7 @@ static void leave_kiss(void)
     if (s_dropped_to_app) {
         ESP_LOGW(TAG, "%lu radio bytes dropped (app too slow)", (unsigned long)s_dropped_to_app);
     }
+    wait_tx_done("session end");
     if (!exit_kiss_to_cat()) {
         ESP_LOGE(TAG, "radio silent after KISS exit");
         s_radio_ok = false;
@@ -1005,7 +1146,9 @@ static void dispatch_frame(const uint8_t *f, size_t n)
         post_arg(EV_KISS_NEEDED, 1); /* data needs the TNC; bring KISS up now */
     }
     if (forward_to_radio(f, n) && type == 0x00) {
-        status_led_tx(estimate_tx_ms(n));
+        const uint32_t tx_ms = estimate_tx_ms(n);
+        status_led_tx(tx_ms);
+        tx_track_frame(tx_ms);
     }
 }
 
